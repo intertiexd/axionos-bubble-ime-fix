@@ -5,20 +5,73 @@
 #
 # Requirements: JDK 17 (javac/keytool), Android SDK build-tools (d8/aapt2/zipalign/apksigner),
 #               platforms/android-34+ (android.jar).
-# Usage: ./build.sh
+# Usage: KS_PASS=... ./build.sh
 
 set -euo pipefail
 
 cd "$(dirname "$0")"
 
 PROJECT_NAME="AxionOS-Bubble-IME-Fix"
-VERSION="1.0.0"
 MODULE_PKG="io.github.intertiexd.axionbubbleimefix"
 KS_ALIAS="axionbubbleimefix"
-KS_PASS="${KS_PASS:-axionbubbleimefix}"
+
+# ---------------------------------------------------------------------------
+# Version: single-sourced from AndroidManifest.xml (android:versionName)
+# ---------------------------------------------------------------------------
+MANIFEST="AndroidManifest.xml"
+if [ ! -f "$MANIFEST" ]; then
+  echo "ERROR: manifest not found: $MANIFEST" >&2
+  exit 1
+fi
+
+VERSION="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' "$MANIFEST" | head -n 1)"
+if [ -z "$VERSION" ]; then
+  # Fallback for manifests where the attribute spans a line break.
+  VERSION="$(python3 - "$MANIFEST" <<'PYEOF' 2>/dev/null || true
+import re, sys
+data = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'android:versionName\s*=\s*"([^"]*)"', data)
+print(m.group(1) if m else "")
+PYEOF
+)"
+fi
+if [ -z "$VERSION" ]; then
+  echo "ERROR: could not determine version: android:versionName is missing or empty in $MANIFEST" >&2
+  exit 1
+fi
+
+# Signing password must be supplied by the caller; there is no hardcoded default.
+if [ -z "${KS_PASS:-}" ]; then
+  echo "ERROR: KS_PASS environment variable is required" >&2
+  exit 1
+fi
 KEY_PASS="${KEY_PASS:-$KS_PASS}"
 
-JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home}"
+# ---------------------------------------------------------------------------
+# JDK 17 auto-detection (only when JAVA_HOME is unset)
+# ---------------------------------------------------------------------------
+if [ -z "${JAVA_HOME:-}" ]; then
+  if detected="$(/usr/libexec/java_home -v 17 2>/dev/null)" && [ -x "$detected/bin/javac" ]; then
+    JAVA_HOME="$detected"
+  else
+    for candidate in "$HOME"/Library/Android/jdk17/*/Contents/Home; do
+      if [ -x "$candidate/bin/javac" ]; then
+        JAVA_HOME="$candidate"
+        break
+      fi
+    done
+    if [ -z "${JAVA_HOME:-}" ] \
+        && [ -x /opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home/bin/javac ]; then
+      JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
+    fi
+  fi
+  if [ -z "${JAVA_HOME:-}" ]; then
+    echo "ERROR: JDK 17 not found. Set JAVA_HOME to a JDK 17 installation." >&2
+    echo "       Tried: /usr/libexec/java_home -v 17, $HOME/Library/Android/jdk17/*/Contents/Home, /opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home" >&2
+    exit 1
+  fi
+fi
+
 ANDROID_SDK="${ANDROID_SDK:-$HOME/Library/Android/sdk}"
 
 export JAVA_HOME
@@ -150,8 +203,12 @@ OUT="dist/${PROJECT_NAME}-v${VERSION}.apk"
   --ks-pass "pass:$KS_PASS" \
   --key-pass "pass:$KEY_PASS" \
   --min-sdk-version 34 \
+  --v4-signing-enabled false \
   --out "$OUT" \
   build/aligned.apk
+
+# v4 signing (.apk.idsig) is disabled above; make sure no stale sidecar is left behind.
+rm -f "${OUT}.idsig"
 
 "$APKSIGNER" verify --verbose "$OUT"
 

@@ -1,30 +1,83 @@
 package io.github.intertiexd.axionbubbleimefix;
 
-import android.os.Binder;
-
+import java.lang.reflect.Method;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XC_MethodReplacement;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * AxionOS Bubble IME Fix.
+ * AxionOS Bubble IME Fix - v1.1.0 surgical (non-invasive) design.
  *
- * AxionOS freeform calls WindowToken#positionChildAt(..., includingParents = true) from
- * Session#bringToFront / Session#bringToBack, which hoists the freeform bubble task token
- * (Leaf:3:12) above the IME placeholder token (ImePlaceholder:13:14). The IME then spawns
- * behind Android Chat Bubbles.
+ * <p><b>Problem.</b> AxionOS freeform reorders window tokens from
+ * {@code Session#bringToFront(IWindow)} / {@code Session#bringToBack(IWindow, IWindow)}.
+ * Those methods call {@code positionChildAt(..., includingParents = true)} on the token's
+ * parent chain, which can hoist the freeform bubble task token ({@code Leaf:3:12}) above the
+ * IME placeholder token ({@code ImePlaceholder:13:14}). Gboard / any IME then spawns behind
+ * Android Chat Bubbles until reboot.
  *
- * This module replaces both methods and only ever reorders with includingParents = false,
- * additionally clamping the token to a layer-safe index.
+ * <p><b>Strategy.</b> Nothing is replaced. The hooks are purely observational plus
+ * corrective:
+ * <ol>
+ *   <li>{@code Session#bringToFront} and {@code Session#bringToBack} get an
+ *       {@link XC_MethodHook} that only bumps a re-entrant {@code ThreadLocal} depth counter
+ *       ({@link #SESSION_REORDER_DEPTH}) before the original body and unwinds it afterwards.
+ *       The original AxionOS {@code Session} code - global lock handling, Binder identity
+ *       clearing, {@code windowForClient}, {@code assignWindowLayers},
+ *       {@code scheduleAnimation} and every future upstream addition - therefore runs
+ *       untouched.</li>
+ *   <li>{@code DisplayArea#positionChildAt} and {@code WindowContainer#positionChildAt} get an
+ *       {@link XC_MethodHook} that is a complete no-op unless the depth counter is non-zero
+ *       (i.e. unless we are inside our own {@code Session#bringToFront/bringToBack} call on the
+ *       same thread). Inside that window it (a) blocks any attempt to reposition a
+ *       {@code DisplayArea} child, (b) forces {@code includingParents = false} so the
+ *       {@code DisplayArea} boundary is never crossed, and (c) clamps a {@code WindowToken}
+ *       move to the highest / lowest index its own window layer allows, so multi-freeform
+ *       stacking inside {@code Leaf:3:12} keeps working while the token can never climb above
+ *       {@code ImePlaceholder:13:14}.</li>
+ * </ol>
+ *
+ * <p><b>Failure policy.</b> Hooks are only installed after the target method's return type has
+ * been verified to be {@code void}, and the corrective reorder is only installed when the
+ * position hooks are in place. Any runtime failure while clamping cancels the move
+ * ({@code param.setResult(null)}) instead of letting the token jump to
+ * {@code Integer.MAX_VALUE} / {@code Integer.MIN_VALUE}. Runtime error logging is
+ * rate-limited ({@link #MAX_ERROR_LOGS}); initialisation logging is never suppressed.
  */
 public final class HookInit implements IXposedHookLoadPackage {
 
     private static final String TAG = "[AxionBubbleImeFix]";
+    private static final String MODULE_VERSION = "1.1.0";
+
+    /** Maximum number of runtime error reports that are ever logged. */
+    private static final int MAX_ERROR_LOGS = 5;
+
+    /** Counts runtime error reports so logs can never flood logcat. */
+    private static final AtomicInteger ERROR_LOG_COUNT = new AtomicInteger();
+
+    /**
+     * Re-entrant depth counter for "we are currently inside our own
+     * {@code Session#bringToFront / Session#bringToBack} call" on the current thread.
+     * {@code Binder} threads are pooled, so {@link #exitSessionReorder()} removes the entry
+     * once the depth reaches zero to make sure no state is ever retained.
+     */
+    private static final ThreadLocal<Integer> SESSION_REORDER_DEPTH = new ThreadLocal<>();
+
+    private static final String SESSION_CLASS = "com.android.server.wm.Session";
+    private static final String IWINDOW_CLASS = "android.view.IWindow";
+    private static final String WINDOW_CONTAINER_CLASS = "com.android.server.wm.WindowContainer";
+    private static final String DISPLAY_AREA_CLASS = "com.android.server.wm.DisplayArea";
+    private static final String WINDOW_TOKEN_CLASS = "com.android.server.wm.WindowToken";
+
+    /** {@code com.android.server.wm.DisplayArea}, resolved once per process. */
+    private volatile Class<?> displayAreaClass;
+
+    /** {@code com.android.server.wm.WindowToken}, resolved once per process. */
+    private volatile Class<?> windowTokenClass;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
@@ -36,28 +89,88 @@ public final class HookInit implements IXposedHookLoadPackage {
         }
 
         try {
-            final Class<?> sessionClass =
-                    XposedHelpers.findClass("com.android.server.wm.Session", lpparam.classLoader);
-            final Class<?> iWindowClass =
-                    XposedHelpers.findClass("android.view.IWindow", lpparam.classLoader);
+            final ClassLoader classLoader = lpparam.classLoader;
 
-            XposedHelpers.findAndHookMethod(sessionClass, "bringToFront", iWindowClass,
-                    new XC_MethodReplacement() {
+            final Class<?> sessionClass = resolveClass(SESSION_CLASS, classLoader);
+            final Class<?> iWindowClass = resolveClass(IWINDOW_CLASS, classLoader);
+            final Class<?> windowContainerClass = resolveClass(WINDOW_CONTAINER_CLASS, classLoader);
+            final Class<?> resolvedDisplayAreaClass = resolveClass(DISPLAY_AREA_CLASS, classLoader);
+            final Class<?> resolvedWindowTokenClass = resolveClass(WINDOW_TOKEN_CLASS, classLoader);
+
+            if (windowContainerClass == null || resolvedDisplayAreaClass == null
+                    || resolvedWindowTokenClass == null) {
+                logInit("required WindowManager classes missing, refusing to hook (no-op)");
+                return;
+            }
+            this.displayAreaClass = resolvedDisplayAreaClass;
+            this.windowTokenClass = resolvedWindowTokenClass;
+
+            final Class<?>[] positionChildAtParams =
+                    new Class<?>[] {int.class, windowContainerClass, boolean.class};
+
+            // ----------------------------------------------------------------------------
+            // Step 1: the corrective hooks MUST be installed before the Session hooks.
+            // ----------------------------------------------------------------------------
+            final boolean displayAreaHooked = hookVoidMethod(
+                    resolvedDisplayAreaClass, "positionChildAt", positionChildAtParams,
+                    new XC_MethodHook() {
                         @Override
-                        protected Object replaceHookedMethod(MethodHookParam param) {
-                            return replaceBringToFront(param);
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            beforeDisplayAreaPositionChildAt(param);
                         }
                     });
 
-            XposedHelpers.findAndHookMethod(sessionClass, "bringToBack", iWindowClass, iWindowClass,
-                    new XC_MethodReplacement() {
+            final boolean windowContainerHooked = hookVoidMethod(
+                    windowContainerClass, "positionChildAt", positionChildAtParams,
+                    new XC_MethodHook() {
                         @Override
-                        protected Object replaceHookedMethod(MethodHookParam param) {
-                            return replaceBringToBack(param);
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            beforeWindowContainerPositionChildAt(param);
                         }
                     });
 
-            XposedBridge.log(TAG + " Hooked Session.bringToFront & bringToBack (includingParents=false)");
+            if (!displayAreaHooked || !windowContainerHooked) {
+                logInit("positionChildAt hooks incomplete (DisplayArea=" + displayAreaHooked
+                        + ", WindowContainer=" + windowContainerHooked
+                        + "), skipping Session hooks (no-op)");
+                return;
+            }
+
+            // ----------------------------------------------------------------------------
+            // Step 2: only now arm the Session hooks, and only touch the depth counter.
+            // ----------------------------------------------------------------------------
+            if (sessionClass == null || iWindowClass == null) {
+                logInit("Session/IWindow classes missing, position hooks stay inert (no-op)");
+                return;
+            }
+
+            final XC_MethodHook sessionReorderCallback = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    enterSessionReorder();
+                }
+
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    exitSessionReorder();
+                }
+            };
+
+            final boolean bringToFrontHooked = hookVoidMethod(
+                    sessionClass, "bringToFront", new Class<?>[] {iWindowClass},
+                    sessionReorderCallback);
+            final boolean bringToBackHooked = hookVoidMethod(
+                    sessionClass, "bringToBack", new Class<?>[] {iWindowClass, iWindowClass},
+                    sessionReorderCallback);
+
+            if (bringToFrontHooked && bringToBackHooked) {
+                logInit("v" + MODULE_VERSION
+                        + " hooked Session.bringToFront/bringToBack"
+                        + " + DisplayArea/WindowContainer.positionChildAt");
+            } else {
+                logInit("Session hooks incomplete (bringToFront=" + bringToFrontHooked
+                        + ", bringToBack=" + bringToBackHooked + ")");
+            }
         } catch (Throwable t) {
             XposedBridge.log(TAG + " init error");
             XposedBridge.log(t);
@@ -65,280 +178,319 @@ public final class HookInit implements IXposedHookLoadPackage {
     }
 
     // ---------------------------------------------------------------------------------------
-    // Session#bringToFront(IWindow)
+    // Hooking helpers
     // ---------------------------------------------------------------------------------------
 
-    private static Object replaceBringToFront(XC_MethodHook.MethodHookParam param) {
+    /**
+     * Resolves {@code className} in {@code classLoader}.
+     *
+     * @return the resolved class, or {@code null} when it is unavailable in this ROM build
+     */
+    private static Class<?> resolveClass(String className, ClassLoader classLoader) {
         try {
-            final Object mService = XposedHelpers.getObjectField(param.thisObject, "mService");
-            if (mService == null) {
-                XposedBridge.log(TAG + " bringToFront: mService is null");
-                return null;
-            }
-            final Object globalLock = XposedHelpers.getObjectField(mService, "mGlobalLock");
-            if (globalLock == null) {
-                XposedBridge.log(TAG + " bringToFront: mGlobalLock is null");
-                return null;
-            }
-
-            synchronized (globalLock) {
-                final long ident = Binder.clearCallingIdentity();
-                try {
-                    final Object win = XposedHelpers.callMethod(
-                            mService, "windowForClient", param.thisObject, param.args[0]);
-                    if (win == null) {
-                        return null;
-                    }
-
-                    final Object token = XposedHelpers.getObjectField(win, "mToken");
-                    if (token != null) {
-                        // Move the app window to the top of its own token only.
-                        XposedHelpers.callMethod(token, "positionChildAt", Integer.MAX_VALUE, win, false);
-
-                        final Object tokenParent = XposedHelpers.callMethod(token, "getParent");
-                        if (tokenParent != null) {
-                            // Re-position the token among same-or-lower layers so that the
-                            // ImePlaceholder token (and its layer) can never be hoisted away.
-                            computeSafeTopPosition(tokenParent, token);
-                        }
-                    }
-
-                    final Object dc = XposedHelpers.callMethod(win, "getDisplayContent");
-                    if (dc != null) {
-                        XposedHelpers.callMethod(dc, "assignWindowLayers", true);
-                        XposedHelpers.callMethod(dc, "scheduleAnimation");
-                    }
-                    return null;
-                } finally {
-                    Binder.restoreCallingIdentity(ident);
-                }
-            }
+            return XposedHelpers.findClass(className, classLoader);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + " bringToFront error");
-            XposedBridge.log(t);
+            logInit("could not resolve " + className + " (" + t + ")");
             return null;
         }
     }
 
-    // ---------------------------------------------------------------------------------------
-    // Session#bringToBack(IWindow, IWindow)
-    // ---------------------------------------------------------------------------------------
-
-    private static Object replaceBringToBack(XC_MethodHook.MethodHookParam param) {
+    /**
+     * Hooks a {@code void} method by exact name and parameter types.
+     *
+     * <p>The method is resolved with {@link XposedHelpers#findMethodExact(Class, String, Object...)}
+     * and its return type is verified with {@code method.getReturnType() == void.class} before
+     * hooking. A non-void method is never hooked (skipping the original body of a method with a
+     * return value would be incorrect), and a warning is logged with {@link #TAG}.
+     *
+     * @param clazz      declaring or inheriting class
+     * @param name       exact method name
+     * @param paramTypes exact parameter types
+     * @param callback   the hook callback to install
+     * @return {@code true} when the hook was installed, {@code false} otherwise
+     */
+    private static boolean hookVoidMethod(Class<?> clazz, String name, Class<?>[] paramTypes,
+            XC_MethodHook callback) {
         try {
-            final Object mService = XposedHelpers.getObjectField(param.thisObject, "mService");
-            if (mService == null) {
-                XposedBridge.log(TAG + " bringToBack: mService is null");
-                return null;
+            final Method method = XposedHelpers.findMethodExact(clazz, name, (Object[]) paramTypes);
+            if (method == null) {
+                logInit("warning: " + clazz.getName() + "#" + name + " not found, skipping hook");
+                return false;
             }
-            final Object globalLock = XposedHelpers.getObjectField(mService, "mGlobalLock");
-            if (globalLock == null) {
-                XposedBridge.log(TAG + " bringToBack: mGlobalLock is null");
-                return null;
+            if (method.getReturnType() != void.class) {
+                logInit("warning: " + clazz.getName() + "#" + name
+                        + " returns " + method.getReturnType().getName()
+                        + " instead of void, skipping hook");
+                return false;
             }
-
-            synchronized (globalLock) {
-                final long ident = Binder.clearCallingIdentity();
-                try {
-                    final Object win = XposedHelpers.callMethod(
-                            mService, "windowForClient", param.thisObject, param.args[0]);
-                    if (win == null) {
-                        return null;
-                    }
-
-                    final Object targetWindow = (param.args != null && param.args.length > 1)
-                            ? param.args[1] : null;
-
-                    final Object parent = XposedHelpers.callMethod(win, "getParent");
-                    final Object token = XposedHelpers.getObjectField(win, "mToken");
-
-                    if (targetWindow != null) {
-                        final Object targetWin = XposedHelpers.callMethod(
-                                mService, "windowForClient", param.thisObject, targetWindow);
-                        if (targetWin == null) {
-                            return null;
-                        }
-
-                        final Object targetParent = XposedHelpers.callMethod(targetWin, "getParent");
-
-                        if (parent != null && parent == targetParent) {
-                            // Same window container: place win directly below targetWin.
-                            positionBelow(parent, win, targetWin);
-                        } else if (token != null) {
-                            final Object targetToken = XposedHelpers.getObjectField(targetWin, "mToken");
-                            final Object tokenParent = XposedHelpers.callMethod(token, "getParent");
-                            if (targetToken != null && tokenParent != null
-                                    && tokenParent == XposedHelpers.callMethod(targetToken, "getParent")) {
-                                // Same token container: place token directly below targetToken.
-                                positionBelow(tokenParent, token, targetToken);
-                            }
-                        }
-                    } else {
-                        if (parent != null) {
-                            XposedHelpers.callMethod(parent, "positionChildAt", 0, win, false);
-                        }
-                        if (token != null) {
-                            final Object tokenParent = XposedHelpers.callMethod(token, "getParent");
-                            if (tokenParent != null) {
-                                computeSafeBottomPosition(tokenParent, token);
-                            }
-                        }
-                    }
-
-                    final Object dc = XposedHelpers.callMethod(win, "getDisplayContent");
-                    if (dc != null) {
-                        XposedHelpers.callMethod(dc, "assignWindowLayers", true);
-                        XposedHelpers.callMethod(dc, "scheduleAnimation");
-                    }
-                    return null;
-                } finally {
-                    Binder.restoreCallingIdentity(ident);
-                }
-            }
+            XposedBridge.hookMethod(method, callback);
+            return true;
         } catch (Throwable t) {
-            XposedBridge.log(TAG + " bringToBack error");
-            XposedBridge.log(t);
-            return null;
+            logInit("warning: " + clazz.getName() + "#" + name
+                    + " unavailable (" + t + "), skipping hook");
+            return false;
         }
     }
 
     // ---------------------------------------------------------------------------------------
-    // Helpers
+    // positionChildAt interception
     // ---------------------------------------------------------------------------------------
 
     /**
-     * Computes the highest index in {@code tokenParent#mChildren} that still keeps {@code token}
-     * within its own window layer (i.e. below every child of a strictly higher layer) and applies
-     * it with includingParents = false.
+     * {@code beforeHookedMethod} body for {@code DisplayArea#positionChildAt(int,
+     * WindowContainer, boolean)}.
      *
-     * Falls back to moving the token to the top of its parent with includingParents = false if
-     * the layer name space is unavailable or the parent holds non-WindowToken children.
-     * includingParents = true is NEVER used.
+     * <p>Complete no-op unless the current thread is inside our own
+     * {@code Session#bringToFront / bringToBack} interception. Inside that window:
+     * <ul>
+     *   <li>a {@code DisplayArea} child is never repositioned: the call is cancelled, so
+     *       {@code Leaf:3:12} can never be hoisted above {@code ImePlaceholder:13:14},</li>
+     *   <li>{@code includingParents} is forced to {@code false} so nothing is ever propagated
+     *       past the {@code DisplayArea} boundary,</li>
+     *   <li>a {@code WindowToken} move is clamped to a layer-safe index among the
+     *       {@code DisplayArea}'s own children (e.g. tokens across layers 3..12 inside
+     *       {@code Leaf:3:12}), preventing lower-layer tokens from climbing over higher-layer
+     *       siblings while preserving multi-freeform stacking.</li>
+     * </ul>
+     *
+     * @param param hook parameter of the in-flight {@code DisplayArea#positionChildAt} call
      */
-    private static void computeSafeTopPosition(Object tokenParent, Object token) {
-        int targetPos;
-        int oldIndex;
+    private void beforeDisplayAreaPositionChildAt(XC_MethodHook.MethodHookParam param) {
+        // Fast path: outside Session reordering this hook does nothing at all.
+        if (!isInSessionReorder()) {
+            return;
+        }
+        if (param.args == null || param.args.length < 3 || param.args[1] == null) {
+            return;
+        }
+
+        final Object child = param.args[1];
+        if (displayAreaClass.isInstance(child)) {
+            // Never allow Session.bringToFront/bringToBack to reposition a DisplayArea
+            // (e.g. Leaf:3:12 above ImePlaceholder:13:14).
+            param.setResult(null);
+            return;
+        }
+
+        // Never propagate includingParents past the DisplayArea boundary.
+        param.args[2] = Boolean.FALSE;
+
+        if (windowTokenClass.isInstance(child) && param.args[0] instanceof Integer) {
+            final int requestedPos = ((Integer) param.args[0]).intValue();
+            clampTokenPosition(param, param.thisObject, child, requestedPos);
+        }
+    }
+
+    /**
+     * {@code beforeHookedMethod} body for {@code WindowContainer#positionChildAt(int,
+     * WindowContainer, boolean)}.
+     *
+     * <p>Complete no-op unless the current thread is inside our own
+     * {@code Session#bringToFront / bringToBack} interception. Inside that window a
+     * {@code DisplayArea} child is never repositioned, and as belt-and-suspenders any
+     * {@code includingParents = true} request that reaches a {@code DisplayArea} is downgraded
+     * to {@code false}.
+     *
+     * @param param hook parameter of the in-flight {@code WindowContainer#positionChildAt} call
+     */
+    private void beforeWindowContainerPositionChildAt(XC_MethodHook.MethodHookParam param) {
+        // Fast path: outside Session reordering this hook does nothing at all.
+        if (!isInSessionReorder()) {
+            return;
+        }
+        if (param.args == null || param.args.length < 3 || param.args[1] == null) {
+            return;
+        }
+
+        if (displayAreaClass.isInstance(param.args[1])) {
+            param.setResult(null);
+            return;
+        }
+
+        // Belt-and-suspenders: never propagate includingParents past the DisplayArea boundary.
+        if (displayAreaClass.isInstance(param.thisObject)
+                && Boolean.TRUE.equals(param.args[2])) {
+            param.args[2] = Boolean.FALSE;
+        }
+    }
+
+    /**
+     * Clamps a {@code WindowToken} move to an index inside {@code tokenParent#mChildren} that
+     * keeps the token within its own window layer.
+     *
+     * <p>{@code requestedPos} is interpreted the way {@code WindowContainer#positionChildAt}
+     * does: {@code Integer.MAX_VALUE} (or anything {@code >= size - 1}) means "to the top",
+     * {@code Integer.MIN_VALUE} (or anything {@code <= 0}) means "to the bottom", anything else
+     * is a concrete index that is left untouched. For top / bottom moves the target index is
+     * clamped so the token never crosses a sibling with a strictly higher / lower layer. When
+     * the clamped index equals the token's current index the whole call is cancelled.
+     *
+     * <p>On <b>any</b> {@link Throwable} (e.g. a non-{@code WindowToken} child whose
+     * {@code getWindowLayerFromType} cannot be resolved) the error is logged through
+     * {@link #logError} and the move is cancelled with {@code param.setResult(null)} so the
+     * token simply stays where it is instead of jumping to {@code MAX_VALUE} /
+     * {@code MIN_VALUE}.
+     *
+     * @param param        hook parameter of the in-flight {@code positionChildAt} call
+     * @param tokenParent  the {@code WindowContainer} whose {@code mChildren} is being reordered
+     * @param token        the {@code WindowToken} child being moved
+     * @param requestedPos the unmodified first argument of {@code positionChildAt}
+     */
+    private void clampTokenPosition(XC_MethodHook.MethodHookParam param, Object tokenParent,
+            Object token, int requestedPos) {
         try {
-            final List<?> children = (List<?>) XposedHelpers.getObjectField(tokenParent, "mChildren");
+            final List<?> children =
+                    (List<?>) XposedHelpers.getObjectField(tokenParent, "mChildren");
             if (children == null) {
-                XposedBridge.log(TAG + " computeSafeTopPosition: mChildren is null, using top");
-                XposedHelpers.callMethod(
-                        tokenParent, "positionChildAt", Integer.MAX_VALUE, token, false);
+                logErrorOnce("clampTokenPosition: mChildren is null, cancelling move");
+                param.setResult(null);
                 return;
             }
-            oldIndex = children.indexOf(token);
+
+            final int size = children.size();
+            final int oldIndex = children.indexOf(token);
             if (oldIndex < 0) {
+                // Token is not a child of this container: nothing to clamp.
+                return;
+            }
+
+            final boolean toTop = (requestedPos == Integer.MAX_VALUE || requestedPos >= size - 1);
+            final boolean toBottom = (requestedPos == Integer.MIN_VALUE || requestedPos <= 0);
+            if (!toTop && !toBottom) {
+                // Concrete middle index requested: keep it, includingParents is already false.
                 return;
             }
 
             final int myLayer = layerOf(token);
-            targetPos = 0;
-            for (int i = children.size() - 1; i >= 0; i--) {
-                if (i == oldIndex) {
-                    continue;
+            final int targetPos;
+            if (toTop) {
+                // Highest index that still keeps the token <= its own window layer.
+                int best = 0;
+                for (int i = size - 1; i >= 0; i--) {
+                    if (i == oldIndex) {
+                        continue;
+                    }
+                    if (layerOf(children.get(i)) <= myLayer) {
+                        best = (i > oldIndex) ? i : (i + 1);
+                        break;
+                    }
                 }
-                final int childLayer = layerOf(children.get(i));
-                if (childLayer <= myLayer) {
-                    targetPos = (i > oldIndex) ? i : (i + 1);
-                    break;
+                targetPos = best;
+            } else {
+                // Lowest index that still keeps the token >= its own window layer.
+                int best = size - 1;
+                for (int i = 0; i < size; i++) {
+                    if (i == oldIndex) {
+                        continue;
+                    }
+                    if (layerOf(children.get(i)) >= myLayer) {
+                        best = (i < oldIndex) ? i : (i - 1);
+                        break;
+                    }
                 }
+                targetPos = best;
+            }
+
+            if (targetPos == oldIndex) {
+                // Already in place: skip the original call entirely.
+                param.setResult(null);
+            } else {
+                param.args[0] = Integer.valueOf(targetPos);
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + " computeSafeTopPosition: fallback to top (" + t + ")");
-            try {
-                XposedHelpers.callMethod(
-                        tokenParent, "positionChildAt", Integer.MAX_VALUE, token, false);
-            } catch (Throwable ignored) {
-                XposedBridge.log(ignored);
-            }
-            return;
-        }
-
-        if (targetPos != oldIndex) {
-            XposedHelpers.callMethod(tokenParent, "positionChildAt", targetPos, token, false);
+            logError("clampTokenPosition failed, cancelling move", t);
+            param.setResult(null);
         }
     }
 
     /**
-     * Computes the lowest index in {@code tokenParent#mChildren} that still keeps {@code token}
-     * within its own window layer (i.e. above every child of a strictly lower layer) and applies
-     * it with includingParents = false.
+     * Reads the window layer of a {@code WindowToken} through
+     * {@code WindowToken#getWindowLayerFromType()}.
      *
-     * Falls back to positionChildAt(Integer.MIN_VALUE, token, false) on any failure.
-     * includingParents = true is NEVER used.
-     */
-    private static void computeSafeBottomPosition(Object tokenParent, Object token) {
-        int targetPos;
-        int oldIndex;
-        try {
-            final List<?> children = (List<?>) XposedHelpers.getObjectField(tokenParent, "mChildren");
-            if (children == null) {
-                XposedBridge.log(TAG + " computeSafeBottomPosition: mChildren is null, using bottom");
-                XposedHelpers.callMethod(
-                        tokenParent, "positionChildAt", Integer.MIN_VALUE, token, false);
-                return;
-            }
-            oldIndex = children.indexOf(token);
-            if (oldIndex < 0) {
-                return;
-            }
-
-            final int myLayer = layerOf(token);
-            targetPos = children.size() - 1;
-            for (int i = 0; i < children.size(); i++) {
-                if (i == oldIndex) {
-                    continue;
-                }
-                final int childLayer = layerOf(children.get(i));
-                if (childLayer >= myLayer) {
-                    targetPos = (i < oldIndex) ? i : (i - 1);
-                    break;
-                }
-            }
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + " computeSafeBottomPosition: fallback to bottom (" + t + ")");
-            try {
-                XposedHelpers.callMethod(
-                        tokenParent, "positionChildAt", Integer.MIN_VALUE, token, false);
-            } catch (Throwable ignored) {
-                XposedBridge.log(ignored);
-            }
-            return;
-        }
-
-        if (targetPos != oldIndex) {
-            XposedHelpers.callMethod(tokenParent, "positionChildAt", targetPos, token, false);
-        }
-    }
-
-    /**
-     * Same as {@code WindowToken#getWindowLayerFromType()} but tolerant of children that are not
-     * WindowTokens: such a child throws and is treated as an "infinite" layer, which forces the
-     * caller into its safe fallback path instead of reordering blindly.
+     * @param windowToken the child being compared; must be a {@code WindowToken}
+     * @return the window layer value
+     * @throws IllegalStateException if the call returns {@code null}; a non-{@code WindowToken}
+     *                               child makes the reflective call throw, which the caller
+     *                               turns into a safe no-op
      */
     private static int layerOf(Object windowToken) {
-        final Integer layer = (Integer) XposedHelpers.callMethod(windowToken, "getWindowLayerFromType");
+        final Integer layer =
+                (Integer) XposedHelpers.callMethod(windowToken, "getWindowLayerFromType");
         if (layer == null) {
             throw new IllegalStateException("getWindowLayerFromType returned null");
         }
         return layer.intValue();
     }
 
+    // ---------------------------------------------------------------------------------------
+    // Re-entrant depth counter
+    // ---------------------------------------------------------------------------------------
+
+    /** Increments the current thread's Session-reorder depth. */
+    private static void enterSessionReorder() {
+        final Integer depth = SESSION_REORDER_DEPTH.get();
+        SESSION_REORDER_DEPTH.set(Integer.valueOf(depth == null ? 1 : depth.intValue() + 1));
+    }
+
     /**
-     * Mirrors Session.java: places {@code child} directly below {@code sibling} inside
-     * {@code parent#mChildren}, with includingParents = false.
+     * Decrements the current thread's Session-reorder depth. Removes the {@link ThreadLocal}
+     * entry as soon as the depth drops to {@code <= 0} so pooled Binder threads never retain
+     * any state.
      */
-    private static void positionBelow(Object parent, Object child, Object sibling) {
-        final List<?> children = (List<?>) XposedHelpers.getObjectField(parent, "mChildren");
-        if (children == null) {
+    private static void exitSessionReorder() {
+        final Integer depth = SESSION_REORDER_DEPTH.get();
+        if (depth == null || depth.intValue() <= 1) {
+            SESSION_REORDER_DEPTH.remove();
             return;
         }
-        final int windowIndex = children.indexOf(child);
-        final int targetIndex = children.indexOf(sibling);
-        if (windowIndex < 0 || targetIndex < 0) {
-            return;
+        SESSION_REORDER_DEPTH.set(Integer.valueOf(depth.intValue() - 1));
+    }
+
+    /** @return {@code true} while the current thread is inside a hooked Session reorder call */
+    private static boolean isInSessionReorder() {
+        final Integer depth = SESSION_REORDER_DEPTH.get();
+        return depth != null && depth.intValue() > 0;
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Logging
+    // ---------------------------------------------------------------------------------------
+
+    /**
+     * Logs an initialisation message. Init logging is always emitted (never rate-limited).
+     *
+     * @param message message without the {@link #TAG} prefix
+     */
+    private static void logInit(String message) {
+        XposedBridge.log(TAG + " " + message);
+    }
+
+    /**
+     * Rate-limited runtime error logging: the first {@link #MAX_ERROR_LOGS} errors are logged,
+     * the next one emits a single suppression notice, and everything after that is silent.
+     *
+     * @param message error description without the {@link #TAG} prefix
+     * @param t       optional throwable, may be {@code null}
+     */
+    private static void logError(String message, Throwable t) {
+        final int count = ERROR_LOG_COUNT.incrementAndGet();
+        if (count <= MAX_ERROR_LOGS) {
+            XposedBridge.log(TAG + " " + message + (t == null ? "" : " (" + t + ")"));
+            if (t != null) {
+                XposedBridge.log(t);
+            }
+        } else if (count == MAX_ERROR_LOGS + 1) {
+            XposedBridge.log(TAG + " further runtime errors suppressed (limit "
+                    + MAX_ERROR_LOGS + " reached)");
         }
-        final int position = (windowIndex < targetIndex) ? (targetIndex - 1) : targetIndex;
-        XposedHelpers.callMethod(parent, "positionChildAt", position, child, false);
+    }
+
+    /**
+     * Rate-limited runtime error logging for messages without a throwable.
+     *
+     * @param message error description without the {@link #TAG} prefix
+     */
+    private static void logErrorOnce(String message) {
+        logError(message, null);
     }
 }

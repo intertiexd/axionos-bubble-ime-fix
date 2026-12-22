@@ -32,6 +32,20 @@ public abstract class XC_MethodHook {
         }
     }
 
+    /**
+     * Called before the hooked method runs. Call {@link MethodHookParam#setResult(Object)} to
+     * skip the original method body entirely.
+     */
+    protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+    }
+
+    /**
+     * Called after the hooked method ran. Only invoked when the original method was not skipped
+     * via {@link MethodHookParam#setResult(Object)} in {@link #beforeHookedMethod}.
+     */
+    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+    }
+
     /** Handle returned by hooking calls; needed so callers compile cleanly. */
     public static class Unhook {
         private Unhook() {
