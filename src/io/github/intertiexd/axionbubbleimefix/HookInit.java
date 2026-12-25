@@ -51,7 +51,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 public final class HookInit implements IXposedHookLoadPackage {
 
     private static final String TAG = "[AxionBubbleImeFix]";
-    private static final String MODULE_VERSION = "1.1.0";
+    private static final String MODULE_VERSION = "1.1.1";
 
     /** Maximum number of runtime error reports that are ever logged. */
     private static final int MAX_ERROR_LOGS = 5;
@@ -79,75 +79,49 @@ public final class HookInit implements IXposedHookLoadPackage {
     /** {@code com.android.server.wm.WindowToken}, resolved once per process. */
     private volatile Class<?> windowTokenClass;
 
+    private volatile boolean ready;
+
     @Override
-    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
-        if (lpparam == null) {
+    public synchronized void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
+        if (ready || lpparam == null) {
             return;
         }
         if (!"android".equals(lpparam.packageName) || !"android".equals(lpparam.processName)) {
             return;
         }
 
+        java.util.ArrayList<XC_MethodHook.Unhook> installed = new java.util.ArrayList<>(4);
         try {
-            final ClassLoader classLoader = lpparam.classLoader;
+            ClassLoader loader = lpparam.classLoader;
+            Class<?> session = XposedHelpers.findClass(SESSION_CLASS, loader);
+            Class<?> window = XposedHelpers.findClass(IWINDOW_CLASS, loader);
+            Class<?> container = XposedHelpers.findClass(WINDOW_CONTAINER_CLASS, loader);
+            displayAreaClass = XposedHelpers.findClass(DISPLAY_AREA_CLASS, loader);
+            windowTokenClass = XposedHelpers.findClass(WINDOW_TOKEN_CLASS, loader);
+            Class<?>[] position = {int.class, container, boolean.class};
+            Method areaMove = resolveVoid(displayAreaClass, "positionChildAt", position);
+            Method childMove = resolveVoid(container, "positionChildAt", position);
+            Method front = resolveVoid(session, "bringToFront", window);
+            Method back = resolveVoid(session, "bringToBack", window, window);
 
-            final Class<?> sessionClass = resolveClass(SESSION_CLASS, classLoader);
-            final Class<?> iWindowClass = resolveClass(IWINDOW_CLASS, classLoader);
-            final Class<?> windowContainerClass = resolveClass(WINDOW_CONTAINER_CLASS, classLoader);
-            final Class<?> resolvedDisplayAreaClass = resolveClass(DISPLAY_AREA_CLASS, classLoader);
-            final Class<?> resolvedWindowTokenClass = resolveClass(WINDOW_TOKEN_CLASS, classLoader);
+            installed.add(install(areaMove, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (ready) beforeDisplayAreaPositionChildAt(param);
+                }
+            }));
 
-            if (windowContainerClass == null || resolvedDisplayAreaClass == null
-                    || resolvedWindowTokenClass == null) {
-                logInit("required WindowManager classes missing, refusing to hook (no-op)");
-                return;
-            }
-            this.displayAreaClass = resolvedDisplayAreaClass;
-            this.windowTokenClass = resolvedWindowTokenClass;
-
-            final Class<?>[] positionChildAtParams =
-                    new Class<?>[] {int.class, windowContainerClass, boolean.class};
-
-            // ----------------------------------------------------------------------------
-            // Step 1: the corrective hooks MUST be installed before the Session hooks.
-            // ----------------------------------------------------------------------------
-            final boolean displayAreaHooked = hookVoidMethod(
-                    resolvedDisplayAreaClass, "positionChildAt", positionChildAtParams,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            beforeDisplayAreaPositionChildAt(param);
-                        }
-                    });
-
-            final boolean windowContainerHooked = hookVoidMethod(
-                    windowContainerClass, "positionChildAt", positionChildAtParams,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            beforeWindowContainerPositionChildAt(param);
-                        }
-                    });
-
-            if (!displayAreaHooked || !windowContainerHooked) {
-                logInit("positionChildAt hooks incomplete (DisplayArea=" + displayAreaHooked
-                        + ", WindowContainer=" + windowContainerHooked
-                        + "), skipping Session hooks (no-op)");
-                return;
-            }
-
-            // ----------------------------------------------------------------------------
-            // Step 2: only now arm the Session hooks, and only touch the depth counter.
-            // ----------------------------------------------------------------------------
-            if (sessionClass == null || iWindowClass == null) {
-                logInit("Session/IWindow classes missing, position hooks stay inert (no-op)");
-                return;
-            }
+            installed.add(install(childMove, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (ready) beforeWindowContainerPositionChildAt(param);
+                }
+            }));
 
             final XC_MethodHook sessionReorderCallback = new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    enterSessionReorder();
+                    if (ready) enterSessionReorder();
                 }
 
                 @Override
@@ -156,105 +130,36 @@ public final class HookInit implements IXposedHookLoadPackage {
                 }
             };
 
-            final boolean bringToFrontHooked = hookVoidMethod(
-                    sessionClass, "bringToFront", new Class<?>[] {iWindowClass},
-                    sessionReorderCallback);
-            final boolean bringToBackHooked = hookVoidMethod(
-                    sessionClass, "bringToBack", new Class<?>[] {iWindowClass, iWindowClass},
-                    sessionReorderCallback);
-
-            if (bringToFrontHooked && bringToBackHooked) {
-                logInit("v" + MODULE_VERSION
-                        + " hooked Session.bringToFront/bringToBack"
-                        + " + DisplayArea/WindowContainer.positionChildAt");
-            } else {
-                logInit("Session hooks incomplete (bringToFront=" + bringToFrontHooked
-                        + ", bringToBack=" + bringToBackHooked + ")");
-            }
+            installed.add(install(front, sessionReorderCallback));
+            installed.add(install(back, sessionReorderCallback));
+            ready = true;
+            logInit("v" + MODULE_VERSION + " hooked Session.bringToFront/bringToBack"
+                    + " + DisplayArea/WindowContainer.positionChildAt");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + " init error");
-            XposedBridge.log(t);
+            ready = false;
+            for (int n = installed.size() - 1; n >= 0; n--) {
+                try {
+                    installed.get(n).unhook();
+                } catch (Throwable cleanup) {
+                    logInit("inert hook cleanup failed: " + cleanup);
+                }
+            }
+            logInit("inactive: " + t);
         }
     }
 
-    // ---------------------------------------------------------------------------------------
-    // Hooking helpers
-    // ---------------------------------------------------------------------------------------
-
-    /**
-     * Resolves {@code className} in {@code classLoader}.
-     *
-     * @return the resolved class, or {@code null} when it is unavailable in this ROM build
-     */
-    private static Class<?> resolveClass(String className, ClassLoader classLoader) {
-        try {
-            return XposedHelpers.findClass(className, classLoader);
-        } catch (Throwable t) {
-            logInit("could not resolve " + className + " (" + t + ")");
-            return null;
+    private static Method resolveVoid(Class<?> owner, String name, Class<?>... args) {
+        Method method = XposedHelpers.findMethodExact(owner, name, (Object[]) args);
+        if (method == null || method.getReturnType() != void.class) {
+            throw new IllegalStateException("Unexpected signature: " + owner + "." + name);
         }
+        return method;
     }
 
-    /**
-     * Hooks a {@code void} method by exact name and parameter types.
-     *
-     * <p>The method is resolved with {@link XposedHelpers#findMethodExact(Class, String, Object...)}
-     * and its return type is verified with {@code method.getReturnType() == void.class} before
-     * hooking. A non-void method is never hooked (skipping the original body of a method with a
-     * return value would be incorrect), and a warning is logged with {@link #TAG}.
-     *
-     * @param clazz      declaring or inheriting class
-     * @param name       exact method name
-     * @param paramTypes exact parameter types
-     * @param callback   the hook callback to install
-     * @return {@code true} when the hook was installed, {@code false} otherwise
-     */
-    private static boolean hookVoidMethod(Class<?> clazz, String name, Class<?>[] paramTypes,
-            XC_MethodHook callback) {
-        try {
-            final Method method = XposedHelpers.findMethodExact(clazz, name, (Object[]) paramTypes);
-            if (method == null) {
-                logInit("warning: " + clazz.getName() + "#" + name + " not found, skipping hook");
-                return false;
-            }
-            if (method.getReturnType() != void.class) {
-                logInit("warning: " + clazz.getName() + "#" + name
-                        + " returns " + method.getReturnType().getName()
-                        + " instead of void, skipping hook");
-                return false;
-            }
-            XposedBridge.hookMethod(method, callback);
-            return true;
-        } catch (Throwable t) {
-            logInit("warning: " + clazz.getName() + "#" + name
-                    + " unavailable (" + t + "), skipping hook");
-            return false;
-        }
+    private static XC_MethodHook.Unhook install(Method method, XC_MethodHook callback) {
+        return java.util.Objects.requireNonNull(XposedBridge.hookMethod(method, callback));
     }
 
-    // ---------------------------------------------------------------------------------------
-    // positionChildAt interception
-    // ---------------------------------------------------------------------------------------
-
-    /**
-     * {@code beforeHookedMethod} body for {@code DisplayArea#positionChildAt(int,
-     * WindowContainer, boolean)}.
-     *
-     * <p>Complete no-op unless the current thread is inside our own
-     * {@code Session#bringToFront / bringToBack} interception. Inside that window:
-     * <ul>
-     *   <li>a {@code DisplayArea} child is never repositioned: the call is cancelled, so
-     *       {@code Leaf:3:12} can never be hoisted above {@code ImePlaceholder:13:14},</li>
-     *   <li>{@code includingParents} is forced to {@code false} so nothing is ever propagated
-     *       past the {@code DisplayArea} boundary,</li>
-     *   <li>a {@code WindowToken} move is clamped to a layer-safe index among the
-     *       {@code DisplayArea}'s own children (e.g. tokens across layers 3..12 inside
-     *       {@code Leaf:3:12}), preventing lower-layer tokens from climbing over higher-layer
-     *       siblings while preserving multi-freeform stacking.</li>
-     * </ul>
-     *
-     * @param param hook parameter of the in-flight {@code DisplayArea#positionChildAt} call
-     */
     private void beforeDisplayAreaPositionChildAt(XC_MethodHook.MethodHookParam param) {
         // Fast path: outside Session reordering this hook does nothing at all.
         if (!isInSessionReorder()) {
@@ -357,7 +262,7 @@ public final class HookInit implements IXposedHookLoadPackage {
             final boolean toTop = (requestedPos == Integer.MAX_VALUE || requestedPos >= size - 1);
             final boolean toBottom = (requestedPos == Integer.MIN_VALUE || requestedPos <= 0);
             if (!toTop && !toBottom) {
-                // Concrete middle index requested: keep it, includingParents is already false.
+                // AxionOS 2.9 returns after a local interior move. Only endpoints propagate.
                 return;
             }
 

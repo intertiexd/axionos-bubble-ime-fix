@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-25
+
+### Fixed
+
+- **All-or-nothing hook activation:** Resolves all four `void` signatures up front, keeps callbacks gated behind `volatile boolean ready` until all four hooks succeed, and calls `unhook()` in reverse order on any partial registration failure (updated compile-only `XC_MethodHook.Unhook` stub accordingly).
+- Documented the verified AxionOS 2.9 `WindowContainer#positionChildAt` non-propagation invariant for concrete interior indices.
+
+### Build
+
+- Added `release.properties` and `verify-apk.sh` pinning the release signing certificate SHA-256, package/version metadata, and DEX stub exclusion; disabled silent keystore auto-generation and switched `apksigner` to `env:` password passing.
+- Hardening & release verification by **ChatGPT Astra**, live verification by **Gemini Neon** (building on **Claude Opus**'s `v1.1.0` review).
+
 ## [1.1.0] - 2026-12-22
 
 ### Changed
@@ -81,5 +93,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Module scope: `System Framework` (`android`).
 - Requires a rooted AxionOS 2.x device (Android 14–16) with Vector or LSPosed installed.
 
+[1.1.1]: https://github.com/intertiexd/axionos-bubble-ime-fix/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/intertiexd/axionos-bubble-ime-fix/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/intertiexd/axionos-bubble-ime-fix/releases/tag/v1.0.0
